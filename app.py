@@ -1,179 +1,281 @@
 import streamlit as st
 import yfinance as yf
-import backtrader as bt
 import pandas as pd
-import matplotlib.pyplot as plt
-from datetime import datetime, timedelta
+import numpy as np
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
-st.set_page_config(page_title="주식 백테스팅 & 사이클 진단기", page_icon="📊", layout="wide")
-
-# ==========================================
-# 1. Backtrader 전략 (20/60일선 추세 추종)
-# ==========================================
-class SmaCrossStrategy(bt.Strategy):
-    params = (('fast', 20), ('slow', 60))
-
-    def __init__(self):
-        self.sma_fast = bt.indicators.SimpleMovingAverage(self.data.close, period=self.p.fast)
-        self.sma_slow = bt.indicators.SimpleMovingAverage(self.data.close, period=self.p.slow)
-        self.crossover = bt.indicators.CrossOver(self.sma_fast, self.sma_slow)
-        self.order = None
-
-    def notify_order(self, order):
-        if order.status in [order.Completed, order.Canceled, order.Margin, order.Rejected]:
-            self.order = None
-
-    def next(self):
-        if self.order:
-            return
-        if not self.position and self.crossover > 0:
-            self.order = self.buy()
-        elif self.position and self.crossover < 0:
-            self.order = self.sell()
+# 페이지 설정
+st.set_page_config(page_title="실전 주식 분석 대시보드", layout="wide")
+st.title("📈 실전 주식 분석 & 컨플루언스 대시보드")
 
 # ==========================================
-# 2. 데이터 수집 & 백테스팅 함수
+# 사이드바 설정
 # ==========================================
-@st.cache_data(ttl=3600)
-def fetch_data(ticker: str, years: int):
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=365 * years)
-    df = yf.download(ticker, start=start_date.strftime('%Y-%m-%d'),
-                     end=end_date.strftime('%Y-%m-%d'), progress=False)
+st.sidebar.header("⚙️ 기본 설정")
+ticker = st.sidebar.text_input("종목 티커 (예: MU, NVDA, AAPL)", value="MU").upper()
+period = st.sidebar.selectbox("조회 기간", ["6mo", "1y", "2y", "5y"], index=1)
+
+st.sidebar.markdown("---")
+st.sidebar.header("📐 피보나치 설정")
+fib_lookback = st.sidebar.slider("고점/저점 탐색 기간 (거래일)", min_value=20, max_value=250, value=120, step=10)
+
+st.sidebar.markdown("---")
+st.sidebar.header("💼 내 포지션 & 물타기 시뮬레이터")
+my_avg_price = st.sidebar.number_input("현재 평단가 ($)", value=780.0, step=1.0)
+my_shares = st.sidebar.number_input("현재 보유 수량 (주)", value=5, step=1, min_value=0)
+add_price = st.sidebar.number_input("추가 매수 예상가 ($)", value=700.0, step=1.0)
+add_shares = st.sidebar.number_input("추가 매수 수량 (주)", value=0, step=1, min_value=0)
+
+# ==========================================
+# 데이터 로드 & 지표 계산
+# ==========================================
+@st.cache_data(ttl=300)
+def load_data(symbol, period_str):
+    df = yf.download(symbol, period=period_str, auto_adjust=False)
     if df.empty:
-        return None, {}
+        return df
+    # yfinance 멀티인덱스 컬럼 평탄화
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    df.index = pd.to_datetime(df.index)
-    df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
-    try:
-        info = yf.Ticker(ticker).info
-    except Exception:
-        info = {}
-    return df, info
+    df.dropna(inplace=True)
+    return df
 
-def run_backtest(df: pd.DataFrame, initial_cash: float = 10000.0):
-    cerebro = bt.Cerebro()
-    cerebro.adddata(bt.feeds.PandasData(dataname=df))
-    cerebro.addstrategy(SmaCrossStrategy, fast=20, slow=60)
-    cerebro.broker.setcash(initial_cash)
-    cerebro.broker.setcommission(commission=0.001)
-    cerebro.addsizer(bt.sizers.PercentSizer, percents=95)
+df = load_data(ticker, period)
 
-    cerebro.addanalyzer(bt.analyzers.SharpeRatio, _name='sharpe', riskfreerate=0.03)
-    cerebro.addanalyzer(bt.analyzers.DrawDown, _name='drawdown')
-    cerebro.addanalyzer(bt.analyzers.TradeAnalyzer, _name='trades')
+if df.empty:
+    st.error(f"'{ticker}' 데이터를 불러올 수 없습니다. 티커명을 확인해주세요.")
+    st.stop()
 
-    strat = cerebro.run()[0]
-    final_val = cerebro.broker.getvalue()
+# 이동평균선
+df["MA20"] = df["Close"].rolling(20).mean()
+df["MA60"] = df["Close"].rolling(60).mean()
 
-    total_ret = (final_val - initial_cash) / initial_cash * 100
-    sharpe = strat.analyzers.sharpe.get_analysis().get('sharperatio', None)
-    max_dd = strat.analyzers.drawdown.get_analysis().get('max', {}).get('drawdown', 0.0)
-    trades = strat.analyzers.trades.get_analysis()
-    closed = trades.get('total', {}).get('closed', 0)
-    won = trades.get('won', {}).get('total', 0)
-    win_rate = (won / closed * 100) if closed > 0 else 0.0
+# RSI (14)
+delta = df["Close"].diff()
+gain = delta.clip(lower=0).rolling(14).mean()
+loss = (-delta.clip(upper=0)).rolling(14).mean()
+rs = gain / loss.replace(0, np.nan)
+df["RSI"] = 100 - (100 / (1 + rs))
 
-    bh_ret = (df['Close'].iloc[-1] / df['Close'].iloc[0] - 1) * 100
-    bh_mdd = abs(((df['Close'] / df['Close'].cummax()) - 1).min() * 100)
+# MACD (12, 26, 9)
+ema12 = df["Close"].ewm(span=12, adjust=False).mean()
+ema26 = df["Close"].ewm(span=26, adjust=False).mean()
+df["MACD"] = ema12 - ema26
+df["Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+df["MACD_Hist"] = df["MACD"] - df["Signal"]
 
-    return {
-        'sma_ret': total_ret, 'sma_mdd': max_dd, 'sharpe': sharpe,
-        'closed': closed, 'won': won, 'win_rate': win_rate,
-        'bh_ret': bh_ret, 'bh_mdd': bh_mdd
-    }
+# 볼린저 밴드 (20, 2)
+bb_std = df["Close"].rolling(20).std()
+df["BB_Upper"] = df["MA20"] + (bb_std * 2)
+df["BB_Lower"] = df["MA20"] - (bb_std * 2)
+
+# 거래량 이동평균 (20)
+df["Vol_MA20"] = df["Volume"].rolling(20).mean()
+
+# ATR (14)
+high_low = df["High"] - df["Low"]
+high_close = (df["High"] - df["Close"].shift()).abs()
+low_close = (df["Low"] - df["Close"].shift()).abs()
+tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+df["ATR"] = tr.rolling(14).mean()
+
+# 최신 값 추출
+latest = df.iloc[-1]
+prev = df.iloc[-2]
+current_price = float(latest["Close"])
+current_atr = float(latest["ATR"]) if not np.isnan(latest["ATR"]) else current_price * 0.03
 
 # ==========================================
-# 3. 웹 UI 구성
+# 1. 피보나치 되돌림 계산
 # ==========================================
-st.title("📊 주식 백테스팅 & 사이클 진단기")
-st.caption("티커명만 입력하면 5년 백테스팅, 추세 진단, 내 평단가 맞춤 대응 전략을 한눈에 보여줍니다.")
+fib_df = df.tail(fib_lookback)
+swing_high = float(fib_df["High"].max())
+swing_low = float(fib_df["Low"].min())
+diff = swing_high - swing_low
 
-with st.sidebar:
-    st.header("🔍 분석 설정")
-    ticker = st.text_input("종목 티커 (예: MU, NVDA, AAPL, 005930.KS)", value="MU").strip().upper()
-    years = st.slider("분석 기간 (년)", 1, 10, 5)
-    st.divider()
-    st.subheader("💼 내 보유 정보 (선택)")
-    avg_price = st.number_input("내 평단가 (0이면 생략)", min_value=0.0, value=0.0, step=1.0)
-    shares = st.number_input("보유 수량 (0이면 생략)", min_value=0.0, value=0.0, step=1.0)
-    run_btn = st.button("🚀 분석 실행", type="primary", use_container_width=True)
+fib_levels = {
+    "0.000 (고점)": swing_high,
+    "0.382": swing_high - diff * 0.382,
+    "0.500": swing_high - diff * 0.500,
+    "0.618": swing_high - diff * 0.618,
+    "0.786": swing_high - diff * 0.786,
+    "1.000 (저점)": swing_low,
+}
 
-if run_btn or ticker:
-    with st.spinner(f"{ticker} 데이터를 불러와 분석 중입니다..."):
-        df, info = fetch_data(ticker, years)
+# 가장 가까운 피보나치 지지/저항 찾기
+fib_below = [v for v in fib_levels.values() if v <= current_price]
+fib_above = [v for v in fib_levels.values() if v > current_price]
+nearest_support = max(fib_below) if fib_below else swing_low
+nearest_resistance = min(fib_above) if fib_above else swing_high
 
-    if df is None or len(df) < 60:
-        st.error(f"'{ticker}' 데이터를 찾을 수 없거나 기간이 너무 짧습니다. 티커명을 확인해 주세요.")
-        st.stop()
+# ==========================================
+# 2. 컨플루언스 점수화 (5점 만점)
+# ==========================================
+signals = []
+score = 0
 
-    bt_res = run_backtest(df)
-    close = df['Close']
-    cur_price = float(close.iloc[-1])
-    recent_1y = df.tail(252)
-    high_52w = float(recent_1y['High'].max())
-    low_52w = float(recent_1y['Low'].min())
-    dd_high = (cur_price / high_52w - 1) * 100
+# ① RSI 과매도 / 눌림목
+rsi_val = float(latest["RSI"])
+if rsi_val <= 35:
+    score += 1
+    signals.append(("RSI (14)", f"{rsi_val:.1f} (과매도/강력 눌림)", "✅ +1"))
+elif rsi_val <= 45:
+    score += 0.5
+    signals.append(("RSI (14)", f"{rsi_val:.1f} (눌림목 진입)", "🟡 +0.5"))
+else:
+    signals.append(("RSI (14)", f"{rsi_val:.1f} (중립/과열)", "⬜ 0"))
 
-    sma20 = float(close.rolling(20).mean().iloc[-1])
-    sma60 = float(close.rolling(60).mean().iloc[-1])
-    sma200 = float(close.rolling(200).mean().iloc[-1])
-    support_3m = float(df.tail(63)['Low'].min())
-    resist_1m = float(df.tail(21)['High'].max())
+# ② MACD 추세 전환
+macd_cross = latest["MACD"] > latest["Signal"]
+macd_rising = latest["MACD_Hist"] > prev["MACD_Hist"]
+if macd_cross or macd_rising:
+    score += 1
+    reason = "골든크로스 유지" if macd_cross else "히스토그램 반등 중"
+    signals.append(("MACD", f"{reason}", "✅ +1"))
+else:
+    signals.append(("MACD", "하락 모멘텀 지속", "⬜ 0"))
 
-    currency = info.get('currency', 'USD')
-    unit = "원" if currency == "KRW" else "$"
-    fmt = ",.0f" if currency == "KRW" else ",.2f"
+# ③ 볼린저 밴드 하단 이탈/지지
+if current_price <= latest["BB_Lower"] * 1.02:
+    score += 1
+    signals.append(("볼린저 밴드", "하단선 터치/이탈 (과매도)", "✅ +1"))
+else:
+    signals.append(("볼린저 밴드", "밴드 내부 정상 범위", "⬜ 0"))
 
-    # 상단 핵심 지표 카드
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("현재가", f"{unit}{cur_price:{fmt}}")
-    c2.metric("52주 고점 대비", f"{dd_high:+.2f}%")
-    c3.metric("단순 보유 수익률", f"{bt_res['bh_ret']:+.1f}%", f"MDD -{bt_res['bh_mdd']:.1f}%", delta_color="inverse")
-    c4.metric("추세 추종 수익률(20/60일)", f"{bt_res['sma_ret']:+.1f}%", f"MDD -{bt_res['sma_mdd']:.1f}%", delta_color="inverse")
+# ④ 거래량 실린 반등
+vol_ratio = float(latest["Volume"] / latest["Vol_MA20"]) if latest["Vol_MA20"] > 0 else 1.0
+is_green_candle = latest["Close"] >= latest["Open"]
+if vol_ratio >= 1.2 and is_green_candle:
+    score += 1
+    signals.append(("거래량 반등", f"평균 대비 {vol_ratio:.1f}배 양봉", "✅ +1"))
+else:
+    signals.append(("거래량 반등", f"평균 대비 {vol_ratio:.1f}배", "⬜ 0"))
 
-    # 추세 진단 배지
-    st.subheader("🧭 현재 추세 & 핵심 가격대")
-    col_a, col_b = st.columns(2)
-    with col_a:
-        trend_text = "🟢 정배열 상승 추세 (20일 > 60일)" if sma20 > sma60 else "🔴 역배열 조정/하락 추세 (20일 < 60일)"
-        ma200_text = "200일선 위 (장기 상승권)" if cur_price > sma200 else "200일선 아래 (장기 조정권)"
-        st.info(f"**단·중기 추세:** {trend_text}\n\n**장기 위치:** {ma200_text}")
-    with col_b:
-        sharpe_str = f"{bt_res['sharpe']:.2f}" if bt_res['sharpe'] is not None else "N/A"
-        st.success(
-            f"**핵심 저항선(1M):** {unit}{resist_1m:{fmt}}  \n"
-            f"**핵심 지지선(3M):** {unit}{support_3m:{fmt}}  \n"
-            f"**전략 승률:** {bt_res['win_rate']:.1f}% ({bt_res['closed']}회 거래, 샤프 {sharpe_str})"
-        )
+# ⑤ 피보나치 주요 눌림목(0.382 ~ 0.786) 위치 여부
+if fib_levels["0.786"] <= current_price <= fib_levels["0.382"]:
+    score += 1
+    signals.append(("피보나치 위치", "핵심 되돌림 구간 (0.382~0.786)", "✅ +1"))
+else:
+    signals.append(("피보나치 위치", "핵심 구간 외", "⬜ 0"))
 
-    # 내 포지션 대응 체크리스트
-    if avg_price > 0 and shares > 0:
-        cost = avg_price * shares
-        pnl = (cur_price - avg_price) * shares
-        pnl_pct = (cur_price / avg_price - 1) * 100
-        st.subheader("💼 내 포지션 진단 & 대응 체크리스트")
-        st.write(f"**평단:** {unit}{avg_price:{fmt}} × {shares:g}주 (원금 {unit}{cost:{fmt}}) | **평가손익:** `{unit}{pnl:+{fmt}} ({pnl_pct:+.2f}%)`")
-        st.table(pd.DataFrame([
-            {"가격 구간": f"{unit}{resist_1m:{fmt}}", "의미": "1차 강한 저항선", "추천 액션": "일부 익절 또는 돌파 시 홀딩"},
-            {"가격 구간": f"{unit}{avg_price:{fmt}}", "의미": "내 평단가 (본전)", "추천 액션": "부담 시 30~50% 비중 축소"},
-            {"가격 구간": f"{unit}{cur_price:{fmt}}", "의미": "현재가", "추천 액션": "지지/돌파 확인 전 관망"},
-            {"가격 구간": f"{unit}{support_3m:{fmt}}", "의미": "핵심 지지선 (3M 바닥)", "추천 액션": "이탈 시 손절 / 지지 시 분할 추매"},
-        ]))
+# 상태 문구
+if score >= 4:
+    verdict = "🔥 강력 눌림목 (분할 매수 적극 검토)"
+elif score >= 2.5:
+    verdict = "🟡 관심 구간 (추가 확인 후 접근)"
+else:
+    verdict = "⚪ 관망 구간 (추세 확인 필요)"
 
-    # 차트 시각화
-    st.subheader(f"📈 {ticker} 최근 1년 주가 & 이동평균선")
-    fig, ax = plt.subplots(figsize=(12, 5))
-    plot_df = df.tail(252).copy()
-    ax.plot(plot_df.index, plot_df['Close'], label='Close', color='black', linewidth=1.6)
-    ax.plot(plot_df.index, close.rolling(20).mean().tail(252), label='SMA 20', color='orange', linestyle='--')
-    ax.plot(plot_df.index, close.rolling(60).mean().tail(252), label='SMA 60', color='blue', linestyle='--')
-    ax.plot(plot_df.index, close.rolling(200).mean().tail(252), label='SMA 200', color='red', alpha=0.6)
-    ax.axhline(support_3m, color='green', linestyle=':', label=f'Support ({unit}{support_3m:{fmt}})')
-    ax.axhline(resist_1m, color='purple', linestyle=':', label=f'Resistance ({unit}{resist_1m:{fmt}})')
-    if avg_price > 0:
-        ax.axhline(avg_price, color='magenta', linewidth=1.5, label=f'My Avg ({unit}{avg_price:{fmt}})')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    st.pyplot(fig)
+# ==========================================
+# 상단 KPI 요약
+# ==========================================
+col1, col2, col3, col4 = st.columns(4)
+change_pct = (current_price - float(prev["Close"])) / float(prev["Close"]) * 100
+col1.metric(f"{ticker} 현재가", f"${current_price:,.2f}", f"{change_pct:+.2f}%")
+col2.metric("컨플루언스 매수 매력도", f"{score:.1f} / 5.0", verdict.split(" ")[1])
+col3.metric("가까운 피보나치 지지선", f"${nearest_support:,.2f}", f"{(nearest_support - current_price)/current_price*100:+.1f}%")
+col4.metric("14일 평균 변동폭 (ATR)", f"${current_atr:,.2f}", f"{current_atr/current_price*100:.1f}%")
+
+st.info(f"**종합 시그널:** {verdict}")
+
+# ==========================================
+# 차트 (캔들 + 이평선 + 볼린저 + 피보나치 + 평단가 + 거래량)
+# ==========================================
+fig = make_subplots(
+    rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.05,
+    row_heights=[0.75, 0.25]
+)
+
+# 캔들스틱
+fig.add_trace(go.Candlestick(
+    x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+    name="주가"
+), row=1, col=1)
+
+# 이동평균선
+fig.add_trace(go.Scatter(x=df.index, y=df["MA20"], name="MA20", line=dict(color="orange", width=1.2)), row=1, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["MA60"], name="MA60", line=dict(color="blue", width=1.2)), row=1, col=1)
+
+# 볼린저 밴드
+fig.add_trace(go.Scatter(x=df.index, y=df["BB_Upper"], name="BB 상단", line=dict(color="gray", width=1, dash="dot")), row=1, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["BB_Lower"], name="BB 하단", line=dict(color="gray", width=1, dash="dot")), row=1, col=1)
+
+# 피보나치 라인
+fib_colors = {
+    "0.000 (고점)": "rgba(255,0,0,0.6)",
+    "0.382": "rgba(255,165,0,0.7)",
+    "0.500": "rgba(255,215,0,0.8)",
+    "0.618": "rgba(0,128,0,0.8)",
+    "0.786": "rgba(0,0,255,0.7)",
+    "1.000 (저점)": "rgba(128,0,128,0.6)",
+}
+for label, price in fib_levels.items():
+    fig.add_hline(
+        y=price, line_dash="dash", line_color=fib_colors[label], line_width=1,
+        annotation_text=f"Fib {label}: ${price:,.2f}", annotation_position="right",
+        row=1, col=1
+    )
+
+# 내 평단가 라인
+if my_shares > 0:
+    fig.add_hline(
+        y=my_avg_price, line_dash="solid", line_color="magenta", line_width=2,
+        annotation_text=f"내 평단가: ${my_avg_price:,.2f}", annotation_position="left",
+        row=1, col=1
+    )
+
+# 거래량
+vol_colors = ["red" if c >= o else "blue" for c, o in zip(df["Close"], df["Open"])]
+fig.add_trace(go.Bar(x=df.index, y=df["Volume"], name="거래량", marker_color=vol_colors), row=2, col=1)
+
+fig.update_layout(
+    height=650, xaxis_rangeslider_visible=False,
+    margin=dict(l=10, r=120, t=30, b=10),
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0)
+)
+st.plotly_chart(fig, use_container_width=True)
+
+# ==========================================
+# 하단 탭 구성
+# ==========================================
+tab1, tab2, tab3 = st.tabs(["🎯 컨플루언스 상세", "💼 평단가 & 물타기 시뮬레이터", "🧭 시나리오 & 리스크 가이드"])
+
+with tab1:
+    st.subheader("다중 지표 체크리스트")
+    sig_df = pd.DataFrame(signals, columns=["지표", "현재 상태", "점수"])
+    st.dataframe(sig_df, use_container_width=True, hide_index=True)
+
+with tab2:
+    st.subheader("내 포지션 현황 및 추가 매수(물타기) 시뮬레이션")
+    cur_eval = my_shares * current_price
+    cur_cost = my_shares * my_avg_price
+    cur_pnl = cur_eval - cur_cost
+    cur_pnl_pct = (cur_pnl / cur_cost * 100) if cur_cost > 0 else 0
+
+    total_shares = my_shares + add_shares
+    new_cost = cur_cost + (add_shares * add_price)
+    new_avg_price = (new_cost / total_shares) if total_shares > 0 else 0
+    needed_rebound = ((new_avg_price - current_price) / current_price * 100) if current_price > 0 else 0
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("현재 평가손익", f"${cur_pnl:,.2f}", f"{cur_pnl_pct:+.2f}%")
+    c2.metric("물타기 후 예상 평단가", f"${new_avg_price:,.2f}", f"{new_avg_price - my_avg_price:+.2f} $")
+    c3.metric("본절까지 필요한 반등률", f"{needed_rebound:+.2f}%", f"총 {total_shares}주 보유")
+
+    st.write(f"- **목표 익절가 (+10%):** ${new_avg_price * 1.10:,.2f}")
+    st.write(f"- **목표 익절가 (+20%):** ${new_avg_price * 1.20:,.2f}")
+
+with tab3:
+    st.subheader("ATR & 피보나치 기반 대응 시나리오")
+    stop_loss = nearest_support - (current_atr * 1.0)
+    bull_target_1 = nearest_resistance
+    bull_target_2 = swing_high
+
+    sc1, sc2, sc3 = st.columns(3)
+    with sc1:
+        st.success(f"**📈 상승 시나리오**\n\n1차 저항: **${bull_target_1:,.2f}**\n\n2차(고점): **${bull_target_2:,.2f}**\n\n현재가 대비 +{(bull_target_1 - current_price)/current_price*100:.1f}% ~ +{(bull_target_2 - current_price)/current_price*100:.1f}% 열려 있음")
+    with sc2:
+        st.warning(f"**↔️ 횡보 시나리오**\n\n예상 박스권: **${nearest_support:,.2f} ~ ${nearest_resistance:,.2f}**\n\n거래량 증가 전까지 지지선 부근 분할 접근 유리")
+    with sc3:
+        st.error(f"**📉 이탈/리스크 관리**\n\n핵심 지지선: **${nearest_support:,.2f}**\n\nATR 반영 손절 가이드: **${stop_loss:,.2f}**\n\n(지지선 하회 후 1×ATR 이탈 시 비중 축소 고려)")
